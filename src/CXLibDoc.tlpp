@@ -1,0 +1,401 @@
+#include "TOTVS.CH"
+#INCLUDE "rwmake.ch"
+#INCLUDE "Protheus.ch"
+#Include 'FWMVCDef.ch'
+#Include 'CXLibDoc.ch'
+#Include "ParmType.ch"
+
+//-------------------------------------------------------------------------------------------------
+/*/{Protheus.doc} CXLibDoc
+@description	Rotina para liberação automática de documentos usando a rotina MATA094
+@autor			Cirilo Rocha
+@since			31/07/2019
+/*========+===============+======+=================================================================
+   Data   | Responsável   |Ticket| Manutenção Efetuada
+==========+===============+======+=================================================================
+ 12/08/19 | Cirilo Rocha  |      | Melhoria para permitir setar o usuário          
+ 30/09/19 | Cirilo Rocha  |      | Melhoria para tratar quando o usuário está com o registro locado
+ 23/10/19 | Cirilo Rocha  |      | Melhoria utilizando a função CXSetUsr           
+ 30/09/20 | Cirilo Rocha  |      | Melhoria no tratamento das mensagens de erro    
+ 22/02/22 | Cirilo Rocha  |      | Correção de erro log na liberação               
+ 29/11/22 | Cirilo Rocha  |      | Pequena revisão no fonte                        
+ 06/12/25 | Cirilo Rocha  |      | Pequena revisão no fonte                        
+          |               |      | 
+          |               |      | 
+==========+===============+======+===============================================================*/
+/*--------------------------------------- LICENÇA DE USO ----------------------------------------*/
+//O SOFTWARE É FORNECIDO "TAL COMO ESTÁ", SEM GARANTIA DE QUALQUER TIPO, EXPRESSA OU IMPLÍCITA,
+//INCLUINDO MAS NÃO SE LIMITANDO A GARANTIAS DE COMERCIALIZAÇÃO, ADEQUAÇÃO A UMA FINALIDADE
+//ESPECÍFICA E NÃO INFRACÇÃO. EM NENHUM CASO OS AUTORES OU TITULARES DE DIREITOS AUTORAIS
+//SERÃO RESPONSÁVEIS POR QUALQUER REIVINDICAÇÃO, DANOS OU OUTRA RESPONSABILIDADE, SEJA 
+//EM AÇÃO DE CONTRATO OU QUALQUER OUTRA FORMA, PROVENIENTE, FORA OU RELACIONADO AO SOFTWARE. 
+//
+//                    *** USE A VONTADE, POR SUA CONTA E RISCO ***
+//-------------------------------------------------------------------------------------------------
+//Ex.:
+//#Include 'CXLibDoc.ch'
+//
+//	Local aRet		AS Array
+//
+//	aRet	:= U_CXLibDoc(	/*cFilDoc*/	,;	//01 Filial do documento (def cFilAnt)
+//							'214368'	,;	//02 Numero do documento (OBRIGATORIO)
+//							/*cTpDoc*/	,;	//03 Tipo do documento (def PC)
+//							/*cCodUsr*/	,;	//04 Usuario liberador (def __cUserID)
+//							/*cOper*/	,;	//05 Operacao (def Lib)
+//							'JUSTIFICATIVA SE HOUVER')	// 06 - Justificativa (def '')
+//	If aRet[lRET_OK]	//Operacao realizada
+//		ApMsgInfo(	'Documento liberado com sucesso!!!','Atenção')
+//	Else			//Ocorreu erro no processo
+//		ApMsgStop(	'ERRO na liberação'+CRLF+;
+//					'<b>ID ERRO:</b> '+aRet[cRET_ID]+CRLF+;
+//					'<b>MENSAGEM:</b> '+aRet[cRET_MSG]+CRLF+;
+//					'<b>SOLUÇÃO:</b> '+aRet[cRET_SOL]	,'Atenção')
+//	EndIf	
+
+//Tipos de documentos 
+//	A1~A9 		- Agronegocio
+//	CT/IC/RV/IR - Contratos
+//	MD/IM 		- Medição de Contratos
+//	NF 			- Nota de Entrada (SD1)
+//	AE			- Autorizacao de Entrega (SC7)
+//	PC/IP 		- Pedido de Compras (SC7) / Item Pedido
+//	CO			- Cotacoes (SC8)
+//	SA 			- Solicitação ao Armazem (SCP)
+//	SC 			- Solicitação de Compras (SC1)
+//	CP			- Contrato de Parceria
+//	GA			- Documento de Garantia
+//	ST			- Solicitacao de Transferencia
+
+//Posicoes do retorno aRet
+// [1]	- Operação realizada (Logico)
+// [2]	- ID do Erro (Char)
+// [3]	- Mensagem de erro (Char)
+// [4]	- Solução Sugerida (Char)
+
+#Define _MsgLinha_		SubStr(RetFileName(ProcSource()),Rat('.',RetFileName(ProcSource()))+1)+'('+StrZero(ProcLine(),5)+')'
+#xTranslate  _ConOut(<cMsg>) => LogMsg(RetFileName(ProcSource()),22,6,1,StrZero(ProcLine(),5),'',ANSIToOEM(<cMsg>))
+//-------------------------------------------------------------------------------------------------
+Static aPosTab	:= 	{;	//Tipo doc       Tab  Ind  Tamanho Chave
+						{'PC|AE|IP'		,'SC7',1,FwTamSX3('C7_NUM')[1]};	//Pedido de Compras / Autorizacao de Entrega
+					,	{'NF'			,'SF1',1,FwTamSX3('F1_DOC')[1]+FwTamSX3('F1_SERIE')[1]+FwTamSX3('F1_FORNECE')[1]+FwTamSX3('F1_LOJA')[1]};	//NF Entrada
+					,	{'CP'			,'SC3',1,FwTamSX3('C3_NUM')[1]};	//Contrato de Parceria
+					,	{'SA'			,'SCP',1,FwTamSX3('CP_NUM')[1]};	//Solicitacao ao armazem
+					,	{'SC'			,'SC1',1,FwTamSX3('C1_NUM')[1]};	//Solicitacao de compras
+					,	{'ST'			,'NNS',1,FwTamSX3('NNS_COD')[1]};
+					,	{'RV|IR|CT|IC'	,'CN9',1,FwTamSX3('CN9_NUMERO')[1]+FwTamSX3('CN9_REVISA')[1]};
+					,	{'MD|IM'		,'CND',4,FwTamSX3('CND_NUMMED')[1]};
+					}								AS Array
+//-------------------------------------------------------------------------------------------------
+Static aDescOp	:= {;
+					{OP_LIB	,"Liberação"};
+				,	{OP_EST	,"Estornar"};
+				,	{OP_SUP	,"Superior"};
+				,	{OP_TRA	,"Transferir p/ Superior"};
+				,	{OP_REJ	,"Rejeição"};
+				,	{OP_BLQ	,"Bloqueio"};
+				,	{OP_VIW	,"Visualização"};	//NÃO USADA!
+					}								AS Array
+//-------------------------------------------------------------------------------------------------
+User Function CXLibDoc(	cFilDoc		AS Character;	//01 Filial do documento (def cFilAnt)
+					,	cNumDoc		AS Character;	//02 Numero do documento (obrigatorio)
+					,	cTipoDoc	AS Character;	//03 Tipo do documento (def PC)
+					,	cUserLib	AS Character;	//04 Usuario liberador (def __cUserID)
+					,	cOperID		AS Character;	//05 Operacao (def Lib)
+					,	cJustif		AS Character;	//06 Justificativa (def '')
+					,	lForcaUsr	AS Logical	;	//07 Forca o usuario passado (def )
+					)								AS Array
+						
+	//-- Declaração de Variáveis ----------------------------------------------
+	Local aAreas	:= {}						AS Array
+	Local aMTAlcDoc								AS Array
+	Local aRet									AS Array
+	Local cChave								AS Character
+	Local cDesc		:= 'DESCONHECIDO'			AS Character
+	Local cTab		:= ''						AS Character
+	Local lLiberou	:= .F.						AS Logical
+	Local nIndice								AS Numeric
+	Local nPos									AS Numeric
+	Local nRecSCR								AS Numeric
+	Local nVezes								AS Numeric
+
+	Private __cInterNet := 'AUTOMATICO'			AS Character	//-- Trata como rotina automatica, para nao mostrar mensagens	
+	Private aCamposDBL							AS Array
+	Private cFieldSC7 							AS Character
+	Private oModel 								AS Object 		//Modelo
+    Private aCamposC7 							AS Array
+
+	//-- Parâmetros da Rotina -------------------------------------------------
+	Default cFilDoc		:= cFilAnt
+	ParamType 1		VAR cNumDoc		AS Character
+	Default cTipoDoc	:= 'PC'
+	Default cUserLib	:= __cUserID
+	Default cOperID		:= OP_LIB
+	Default cJustif		:= ''
+	Default lForcaUsr	:= .T.
+
+	//-- Inicializa Variáveis -------------------------------------------------
+	aEval({'SM0','SC7','SCR','DBL','DHL','SAK','SAL','SCP','SC1','CNB','CNC','CNE','SD1'},{|x| aAdd(aAreas,(x)->(FwGetArea())) })	;	aAdd(aAreas,FwGetArea())		//-- Salva áreas
+	
+	//-- Variáveis compartilhadas de mensagens de erro
+	cMsgErr		:= IIf(Type('cMsgErr')<>'C','',cMsgErr)
+	cCodErr		:= IIf(Type('cCodErr')<>'C','',cCodErr)
+	cSoluc		:= IIf(Type('cSoluc')<>'C','',cSoluc)
+	cMsg		:= IIf(Type('cMsg')<>'C','',cMsg)
+	_lErro		:= IIf(Type('_lErro')<>'L',.F.,_lErro)
+
+	aRet			:= Array(nRET_TAM)
+	aRet[lRET_OK]	:= .T.
+	aRet[cRET_ID]	:= _MsgLinha_
+	aRet[cRET_MSG]	:= 'Operação concluída com sucesso!'
+	aRet[cRET_SOL]	:= ''
+
+	//-------------------------------------------------------------------------
+	aEval(aDescOp,{|x| IIf(x[1] == cOperID,cDesc := x[2],) })
+	_ConOut('CXLibDoc: Início do processo de '+cDesc+' de documentos',,.T.)
+	_ConOut(' - Documento: '+cTipoDoc+' - '+cFilDoc+' - '+RTrim(cNumDoc))
+	_ConOut(' - Usuário: '+cUserLib)
+	_ConOut(' - Operação: '+cOperID)
+
+	//-- Trecho do fonte padrão, necessário ao funcionamento ------------------
+    aCamposC7 	:= MtGetFec("SC7","C7")
+	aCamposDBL	:= MtGetFec("DBL","DBL")
+	cFieldSC7 	:= ''
+	aEval(aCamposC7,{|a| cFieldSC7+='|'+a}) //campos da estrutura do model
+	
+	//-------------------------------------------------------------------------
+	If 	aRet[lRET_OK]
+		If SM0->(MsSeek(cEmpAnt+cFilDoc))
+			cFilAnt	:= cFilDoc
+		Else
+			aRet[lRET_OK]	:= .F.
+			aRet[cRET_ID]	:= _MsgLinha_
+			aRet[cRET_MSG]	:= 'Erro ao configurar a filial '+cFilDoc
+			aRet[cRET_SOL]	:= 'INFORME O SETOR DE T.I.'
+		EndIf
+	EndIf	
+	
+	//-- Valido as operações válidas ---------------------------------------------
+	If 	aRet[lRET_OK] .And. ;
+		.Not. ( cOperID $ OP_LIB+'/'+OP_EST+'/'+OP_SUP+'/'+OP_TRA+'/'+OP_REJ+'/'+OP_BLQ )
+		
+		aRet[lRET_OK]	:= .F.
+		aRet[cRET_ID]	:= _MsgLinha_
+		aRet[cRET_MSG]	:= 'Operação '+cOperID+' solicitada é inválida.'
+		aRet[cRET_SOL]	:= 'INFORME O SETOR DE T.I.: Verifique as opções no include CXLibDoc ou atualize a rotina.'
+	EndIf
+
+	//-- Ajusta tamanho das variaveis ----------------------------------------
+	cFilDoc		:= PadR(cFilDoc,FwTamSX3('CR_FILIAL')[1])	
+	cNumDoc		:= PadR(cNumDoc,FwTamSX3('CR_NUM')[1])
+	cTipoDoc	:= PadR(cTipoDoc,FwTamSX3('CR_TIPO')[1])
+	cUserLib	:= PadR(cUserLib,FwTamSX3('CR_USER')[1])
+	
+	//-- Posiciono registro a ser liberado ------------------------------------
+	SCR->(dbSetOrder(2))
+	If 	aRet[lRET_OK] .And. ;
+		.Not. SCR->(dbSeek(cFilDoc+cTipoDoc+cNumDoc+cUserLib))
+		
+		aRet[lRET_OK]	:= 	.F.
+		aRet[cRET_ID]	:= 	_MsgLinha_
+		aRet[cRET_MSG]	:= 	'Erro ao localizar o controle de alçada do documento '+RTrim(cFilDoc)+'-'+;
+							RTrim(cNumDoc)+'-'+RTrim(cTipoDoc)+'-'+RTrim(cUserLib)
+		aRet[cRET_SOL]	:= 	'INFORME O SETOR DE T.I.: Verifique se os dados passados estão corretos e existem na tabela SCR'
+
+	Endif
+	nRecSCR	:= SCR->(Recno())
+	
+	//-- Busco tabela vinculada ao processo para verificar se esta locada -----
+	If aRet[lRET_OK]
+		nPos := aScan(aPosTab,{|x| cTipoDoc $ x[1]})
+		If nPos > 0
+			cTab	:= aPosTab[nPos][2]
+			nIndice	:= aPosTab[nPos][3]
+			cChave	:= FWxFilial(cTab)+Left(cNumDoc,aPosTab[nPos][4])
+		ElseIf 	cTipoDoc >= "A1" .And. ;	// Documentos do modulo Agro
+				cTipoDoc <= "A9" 
+			If FindFunction("OGXUtlOrig") //Identifica que esta utilizando o sigaagr				
+				If 	OGXUtlOrig() .And. ;
+					FindFunction("OGX701AALC")	
+			
+					aMTAlcDoc := AGRXCOM2(	cNumDoc		,;
+											cTipoDoc	,;
+											SCR->(Recno()))			
+					
+					If .Not. Empty(aMTAlcDoc[3])
+						cTab	:= aMTAlcDoc[1]
+						nIndice	:= aMTAlcDoc[2]
+						cChave	:= aMTAlcDoc[3]
+					EndIf
+				EndIf
+			EndIf			
+		Else
+			If .Not. Empty(aMTAlcDoc := MTGetAlcPE(cTipoDoc))
+				cTab	:= aMTAlcDoc[2]
+				nIndice	:= aMTAlcDoc[3]
+				cChave	:= Left(cNumDoc,Len(&(aMTAlcDoc[4])))
+			EndIf
+		EndIf
+	
+		If Empty(cTab)
+			aRet[lRET_OK]	:= 	.F.
+			aRet[cRET_ID]	:= 	_MsgLinha_
+			aRet[cRET_MSG]	:= 	'Erro ao localizar a tabela vinculada ao tipo de documento '+cTipoDoc
+			aRet[cRET_SOL]	:= 	'INFORME O SETOR DE T.I.'
+		Else	//-- Posiciono registro a ser liberado
+			(cTab)->(dbSetOrder(nIndice))
+			If .Not. (cTab)->(MsSeek(cChave))
+				aRet[lRET_OK]	:= 	.F.
+				aRet[cRET_ID]	:= 	_MsgLinha_
+				aRet[cRET_MSG]	:= 	'Erro ao localizar o registro '+cChave+' na tabela '+cTab+' - '+FwSX2Util():GetX2Name(cTab)
+				aRet[cRET_SOL]	:= 	'INFORME O SETOR DE T.I.'
+			Endif
+		EndIf
+	EndIf
+
+	//-- Tento locar a tabela -------------------------------------------------
+	If aRet[lRET_OK]
+		nVezes	:= 0
+		While .Not. (cTab)->(MsRLock())
+			nVezes++
+			Sleep(100)
+			
+			If nVezes > 20
+				aRet[lRET_OK]	:= 	.F.
+				aRet[cRET_ID]	:= 	_MsgLinha_
+				aRet[cRET_MSG]	:= 	'Erro ao travar o registro '+cChave+' na tabela '+cTab+' - '+FwSX2Util():GetX2Name(cTab)+CRLF+;
+									'Existe algum usuário com o documento aberto.'
+				aRet[cRET_SOL]	:= 	'AGUARDE O USUÁRIO SAIR'
+				Exit
+			EndIf
+		EndDo
+	EndIf
+
+	//-------------------------------------------------------------------------
+	If aRet[lRET_OK]
+		nVezes	:= 0
+		While .Not. SCR->(MsRLock())
+			nVezes++
+			Sleep(100)
+			
+			If nVezes > 20
+				aRet[lRET_OK]	:= 	.F.
+				aRet[cRET_ID]	:= 	_MsgLinha_
+				aRet[cRET_MSG]	:= 	'Erro ao travar registro de liberação (SCR).'+CRLF+;
+									'Existe algum usuário com o documento aberto.'
+				aRet[cRET_SOL]	:= 	'AGUARDE O USUÁRIO SAIR'
+				Exit
+			EndIf
+		EndDo
+	EndIf
+	
+	//-------------------------------------------------------------------------
+	PswOrder(1)	//Ordem PSW por codigo
+	If 	aRet[lRET_OK] .And. ;
+		lForcaUsr .And. ;
+		.Not. (__cUserID == cUserLib)
+			
+		If ExistBlock('CXSETUSR')
+			//Seta o usuario
+			If .Not. U_CXSetUsr(cUserLib,.F.)
+				aRet[lRET_OK]	:= .F.
+				aRet[cRET_ID]	:= cCodErr
+				aRet[cRET_MSG]	:= cMsgErr
+				aRet[cRET_SOL]	:= cSoluc
+			EndIf
+		Else
+			If PswSeek(cUserLib)
+				__cUserID	:= cUserLib
+				cUserName	:= UsrRetName(cUserLib)	//Atualizo o nome de usuario
+			Else
+				aRet[lRET_OK]	:= .F.
+				aRet[cRET_ID]	:= _MsgLinha_
+				aRet[cRET_MSG]	:= 'Erro ao forçar o usuário '+cUserLib+'.'
+				aRet[cRET_SOL]	:= 'INFORME O SETOR DE T.I.'
+			EndIf
+		EndIf
+	EndIf
+	
+	//-- Execauto da Liberação MATA094 ----------------------------------------
+	If aRet[lRET_OK]
+		oModel := FWLoadModel("MATA094") //Carrega o modelo
+		oModel:SetOperation(MODEL_OPERATION_UPDATE) //Seta operação
+		A094SetOp( cOperID )	//-- Obrigatoriamente preciso fazer isso aqui (antes do Activate)
+		oModel:Activate() 		//Ativa o modelo
+		
+		If .Not. Empty( cJustif )	//-- Obrigatoriamente precisa se apos o Activate
+			//oModel:GetModel("FieldSCR"):SetValue( 'CR_OBS' , cJustif )
+			FWFldPut('CR_OBS' , cJustif)
+		EndIf
+
+		If 	oModel:VldData()
+			Begin Transaction
+			
+				//Validação e Gravação do Modelo
+				If oModel:CommitData()
+					//Validacao auxiliar
+					If cOperID $ OP_LIB
+						SCR->(dbGoTo(nRecSCR))
+						If Empty(SCR->CR_DATALIB)
+							DisarmTransaction()
+							aRet[lRET_OK]	:= .F.
+							aRet[cRET_ID]	:= _MsgLinha_
+							aRet[cRET_MSG]	:= 'Erro desconhecido. Documento não liberado.'
+							aRet[cRET_SOL]	:= 'INFORME O SETOR DE T.I.'
+						Else
+							lLiberou	:= .T.
+						EndIf
+					Else
+						lLiberou	:= .T.
+					EndIf
+				Else
+					DisarmTransaction()
+					
+					aRet[lRET_OK]	:= .F.
+					aRet[cRET_ID]	:= _MsgLinha_
+					aRet[cRET_MSG]  := oModel:GetErrorMsgText()
+					aRet[cRET_SOL] 	:= oModel:GetErrorMessage()[MODEL_MSGERR_SOLUCTION]
+				EndIf 
+			
+			End Transaction
+		Else						//Erro
+			aRet[lRET_OK]	:= .F.
+			aRet[cRET_ID]	:= _MsgLinha_
+			aRet[cRET_MSG]  := oModel:GetErrorMsgText()
+			aRet[cRET_SOL] 	:= oModel:GetErrorMessage()[MODEL_MSGERR_SOLUCTION]
+		EndIf
+
+		oModel:DeActivate()		;	oModel:Destroy()		;		FreeObj(oModel)
+
+	EndIf
+	
+	//-- Tratamento complementar de erros
+	If 	.Not. lLiberou .And. ;
+		aRet[lRET_OK]
+
+		aRet[lRET_OK]	:= .F.
+		aRet[cRET_ID]	:= _MsgLinha_
+		aRet[cRET_MSG]	:= 'Erro desconhecido. Documento não liberado.'
+		aRet[cRET_SOL]	:= 'INFORME O SETOR DE T.I.'
+	EndIf
+
+	MsUnlockAll()							//-- Libero todos os registros
+	aEval(aAreas,{|x|FwRestArea(x)})		//-- Restaura áreas
+	
+	If aRet[lRET_OK]
+		_ConOut('Operação com o documento '+cTipoDoc+' - '+cFilDoc+' - '+RTrim(cNumDoc)+' realizada com sucesso!!!!',,,_MsgLinha_)
+	Else
+		_ConOut('ERRO NA OPERAÇÃO!!!!')
+		_ConOut('PROBLEMA: '+aRet[cRET_ID]+' - '+aRet[cRET_MSG])
+		If .Not. Empty(aRet[cRET_SOL])
+			_ConOut('SOLUÇÃO: '+aRet[cRET_SOL])
+		EndIf
+		
+		//-- Preenche as variáveis compartilhadas
+		cCodErr	:= aRet[cRET_ID] 
+		cMsgErr	:= aRet[cRET_MSG]
+		cSoluc	:= aRet[cRET_SOL]
+		cMsg	:= cCodErr+': '+cMsgErr+IIf(!Empty(cSoluc),CRLF+'SOLUÇÃO: '+cSoluc,'')
+		_lErro	:= .T.
+	EndIf
+	
+Return aRet
